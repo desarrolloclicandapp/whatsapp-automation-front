@@ -16,6 +16,7 @@ import { useLanguage } from '../context/LanguageContext';
 import { useTheme } from '../context/ThemeContext';
 import { useBranding } from '../context/BrandingContext';
 import { classifyGhlInstallCallback } from '../utils/ghlInstallCallback';
+import { findLegacyInstalledLocation, watchGhlInstallPending } from '../utils/ghlInstallPendingState';
 import '../index.next.css';
 
 import {
@@ -342,6 +343,7 @@ export default function AgencyDashboard({ token, onLogout }) {
 
     const [storedAgencyId, setStoredAgencyId] = useState(localStorage.getItem("agencyId"));
     const queryParams = new URLSearchParams(window.location.search);
+    const installWatch = React.useRef(null);
     const AGENCY_ID = storedAgencyId || queryParams.get("agencyId");
     const initialTabParam = String(queryParams.get("tab") || "").trim().toLowerCase();
     const initialTab = ["overview", "billing", "reliability", "settings", "builder", "templates-meta"].includes(initialTabParam)
@@ -758,11 +760,11 @@ export default function AgencyDashboard({ token, onLogout }) {
         return effectiveAgencyId || null;
     };
 
-    const fetchAgencyLocationsSnapshot = async () => {
+    const fetchAgencyLocationsSnapshot = async (signal) => {
         const effectiveAgencyId = await resolveEffectiveAgencyIdForAgencyRequests();
-        if (!effectiveAgencyId) return [];
+        if (!effectiveAgencyId || signal?.aborted) return [];
 
-        const locRes = await authFetch(`/agency/locations?agencyId=${encodeURIComponent(effectiveAgencyId)}`);
+        const locRes = await authFetch(`/agency/locations?agencyId=${encodeURIComponent(effectiveAgencyId)}`, { signal });
         if (!locRes?.ok) return [];
 
         const locData = await locRes.json().catch(() => []);
@@ -873,17 +875,47 @@ export default function AgencyDashboard({ token, onLogout }) {
         }
     };
 
-    const findLegacyInstalledLocation = (snapshot, baselineIds, watchStartedAt) => {
-        const recentThresholdMs = watchStartedAt - 15000;
-
-        return snapshot.find((loc) => {
-            const locationId = String(loc?.location_id || "").trim();
-            if (!locationId) return false;
-            if (!baselineIds.has(locationId)) return true;
-
-            const createdAtMs = loc?.created_at ? new Date(loc.created_at).getTime() : Number.NaN;
-            return Number.isFinite(createdAtMs) && createdAtMs >= recentThresholdMs;
-        }) || null;
+    const monitorPendingGhlInstall = async ({ resume, baselineIds, watchStartedAt } = {}) => {
+        if (installWatch.current) return;
+        const controller = new AbortController();
+        installWatch.current = controller;
+        let toastId;
+        const dismiss = () => { if (toastId != null) toast.dismiss(toastId); };
+        controller.signal.addEventListener('abort', dismiss, { once: true });
+        try {
+            const result = await watchGhlInstallPending({
+                resume, baselineIds, watchStartedAt, signal: controller.signal,
+                loadPending: async signal => {
+                    const response = await authFetch('/agency/ghl-install-pending/latest', { signal });
+                    if (!response.ok) throw new Error(t('agency.install.error'));
+                    return response.json();
+                },
+                loadSnapshot: fetchAgencyLocationsSnapshot,
+                onWaiting: state => {
+                    const message = state === 'waiting_location_notice'
+                        ? t('agency.install.waiting_location_notice')
+                        : t('agency.install.no_notice_yet');
+                    toastId = toast.info(message, { id: toastId, duration: Infinity });
+                }
+            });
+            dismiss();
+            if (controller.signal.aborted) return;
+            if (result.state === 'done') {
+                setLocations(result.snapshot);
+                await refreshData();
+                if (!controller.signal.aborted) {
+                    toast.success(t('agency.install.completed'), { description: result.location.name || undefined });
+                }
+            } else if (result.state === 'expired') {
+                toast.info(t('agency.install.location_notice_missing'));
+            }
+        } catch {
+            if (!controller.signal.aborted && !resume) toast.error(t('agency.install.error'));
+        } finally {
+            controller.signal.removeEventListener('abort', dismiss);
+            dismiss();
+            if (installWatch.current === controller) installWatch.current = null;
+        }
     };
 
     const waitForLegacyInstallCompletion = async (options = {}) => {
@@ -892,7 +924,8 @@ export default function AgencyDashboard({ token, onLogout }) {
             baselineSnapshot: providedBaselineSnapshot = null,
             watchStartedAt: providedWatchStartedAt = null,
             manageLoading = true,
-            showCompletionToast = true
+            showCompletionToast = true,
+            monitorAfterTimeout = false
         } = options;
         const watchStartedAt = Number.isFinite(providedWatchStartedAt) ? providedWatchStartedAt : Date.now();
         if (manageLoading) {
@@ -936,8 +969,12 @@ export default function AgencyDashboard({ token, onLogout }) {
             }
 
             if (isCancelled()) return;
-            await refreshData();
-            toast.info(t('agency.install.waiting_webhook'));
+            if (monitorAfterTimeout) {
+                void monitorPendingGhlInstall({ baselineIds, watchStartedAt });
+            } else {
+                await refreshData();
+                toast.info(t('agency.install.waiting_webhook'));
+            }
             window.history.replaceState({}, document.title, window.location.pathname);
             return null;
         } catch (error) {
@@ -1146,12 +1183,15 @@ export default function AgencyDashboard({ token, onLogout }) {
         if (callback.hasLegacyCompanyOnlyCallback && !isAutoSyncing) {
             console.warn("[Install] Legacy callback with new_install only detected. Waiting for webhook instead of calling sync-ghl.");
             window.history.replaceState({}, document.title, window.location.pathname);
-            waitForLegacyInstallCompletion({ isCancelled: () => cancelled });
+            waitForLegacyInstallCompletion({ isCancelled: () => cancelled, monitorAfterTimeout: true });
         } else if (callback.isGhlUpdateCallback && !isAutoSyncing) {
             syncGhlUpdate(oauthCode);
         } else if (callback.shouldAutoSyncInstall && !isAutoSyncing) {
             // Con OAuth code directo (marketplace), no bloqueamos esperando webhook.
             autoSyncAgency(targetLocationId, oauthCode, { skipInstallPolling: callback.skipInstallPolling });
+        } else if (!callback.legacyInstall && !callback.locationId && !oauthCode &&
+            queryParams.get("msg") !== "agency_installed" && !isAutoSyncing) {
+            void monitorPendingGhlInstall({ resume: true });
         }
         try { const payload = JSON.parse(atob(token.split('.')[1])); setUserEmail(payload.email); } catch (e) { }
 
@@ -1185,6 +1225,8 @@ export default function AgencyDashboard({ token, onLogout }) {
         }
         return () => {
             cancelled = true;
+            installWatch.current?.abort();
+            installWatch.current = null;
         };
     }, []);
 
@@ -1750,6 +1792,8 @@ export default function AgencyDashboard({ token, onLogout }) {
                     throw new Error(pendingData.error || t('agency.install.error'));
                 }
 
+                installWatch.current?.abort();
+                installWatch.current = null;
                 console.log("Redirigiendo a:", resolvedInstallUrl);
                 if (popupWindow && !popupWindow.closed) {
                     try {

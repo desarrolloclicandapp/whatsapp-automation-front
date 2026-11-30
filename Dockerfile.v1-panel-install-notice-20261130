@@ -1,0 +1,4 @@
+ARG BASE=waflow-v1-frontend:20261118-cierre
+FROM ${BASE}
+RUN rm -rf /app/dist
+COPY dist/ /app/dist/
